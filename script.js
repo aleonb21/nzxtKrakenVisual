@@ -1,15 +1,16 @@
-/* global document, requestAnimationFrame, window, setInterval, clearInterval, URLSearchParams, Node */
+/* global document, window, setInterval, clearInterval, URLSearchParams, Node */
 /*
-  NZXT "Lumen" Kraken web integration.
+  NZXT "Lumen" Kraken Z3 web integration.
   Based on @najibra's Lumen (https://najibra.github.io/nzxtv2/lumen/).
 
   Inside NZXT CAM the page loads with ?kraken=1 and CAM calls
   window.nzxt.v1.onMonitoringDataUpdate; in a normal browser a configuration
   card is shown and the dashboard runs on simulated data.
 
-  Motion is intentionally restrained: values ease toward their targets, the
-  load ring sweeps smoothly with a softly breathing leading dot, and a faint
-  sheen rotates slowly around the ring like light catching polished metal.
+  Rendering is strictly event-driven (no continuous requestAnimationFrame loop)
+  and throttled to at most 1 Hz, only mutating the DOM when a displayed value
+  or ring percentage actually changes. This minimizes USB 2.0 frame streaming
+  to the Kraken Z3 LCD controller for long-term stability.
 */
 
 (() => {
@@ -18,29 +19,20 @@
   const cToF = (c) => (c * 9) / 5 + 32;
 
   const CX = 320, CY = 320, R = 300;
+  const MIN_UPDATE_MS = 1000;
 
-  /* ---------- sheen arc geometry ---------- */
+  /* ---------- diffed DOM updates (zero idle repaints) ---------- */
 
-  function arcPath(r, a0deg, a1deg) {
-    const a0 = (a0deg * Math.PI) / 180, a1 = (a1deg * Math.PI) / 180;
-    const x0 = CX + r * Math.cos(a0), y0 = CY + r * Math.sin(a0);
-    const x1 = CX + r * Math.cos(a1), y1 = CY + r * Math.sin(a1);
-    const large = Math.abs(a1deg - a0deg) > 180 ? 1 : 0;
-    return `M ${x0.toFixed(1)} ${y0.toFixed(1)} A ${r} ${r} 0 ${large} 1 ${x1.toFixed(1)} ${y1.toFixed(1)}`;
-  }
-  $('sheen').setAttribute('d', arcPath(R, 0, 34));
+  const lastText = {};
+  let lastRingPct = null;
+  let lastUpdateMs = 0;
 
-  /* ---------- eased counters ---------- */
+  function setValue(id, value) {
+    if (typeof value !== 'number' || !isFinite(value)) return;
+    const text = `${Math.round(value)}`;
+    if (lastText[id] === text) return;
+    lastText[id] = text;
 
-  const counters = {
-    'cpu-value':    { cur: null, tgt: null },
-    'liquid-value': { cur: null, tgt: null },
-    'gpu-value':    { cur: null, tgt: null },
-    'ram-value':    { cur: null, tgt: null },
-    'power-value':  { cur: null, tgt: null },
-  };
-
-  function setRawText(id, text) {
     const el = $(id);
     if (!el) return;
     if (el.firstChild && el.firstChild.nodeType === Node.TEXT_NODE) {
@@ -50,58 +42,26 @@
     }
   }
 
-  function setTarget(id, value) {
-    const c = counters[id];
-    if (!c || typeof value !== 'number' || !isFinite(value)) return;
-    if (c.cur === null) { c.cur = value; c.tgt = value; setRawText(id, `${Math.round(value)}`); return; }
-    c.tgt = value;
-  }
+  function setRing(cpuTempC) {
+    if (typeof cpuTempC !== 'number' || !isFinite(cpuTempC)) return;
+    const pct = Math.round(clamp(cpuTempC, 0, 100));
+    if (lastRingPct === pct) return;
+    lastRingPct = pct;
 
-  // load ring fraction (CPU temp / 100), eased separately for a smooth sweep
-  let loadCur = 0, loadTgt = 0;
-
-  function tickValues() {
-    for (const [id, c] of Object.entries(counters)) {
-      if (c.cur === null || c.tgt === null) continue;
-      const diff = c.tgt - c.cur;
-      if (Math.abs(diff) < 0.5) c.cur = c.tgt;
-      else c.cur += diff * 0.1;
-      setRawText(id, `${Math.round(c.cur)}`);
-    }
-    loadCur += (loadTgt - loadCur) * 0.08;
-  }
-
-  /* ---------- animation loop ---------- */
-
-  function animate(timeMs) {
-    const t = timeMs / 1000;
-    tickValues();
-
-    // load ring + leading dot
-    const frac = clamp(loadCur, 0, 1);
-    $('load-arc').setAttribute('stroke-dasharray', `${(frac * 100).toFixed(2)} 100`);
-    const ang = (-90 + frac * 360) * Math.PI / 180;
+    const frac = pct / 100;
+    $('load-arc').setAttribute('stroke-dasharray', `${pct} 100`);
+    const ang = ((-90 + frac * 360) * Math.PI) / 180;
     $('load-dot').setAttribute('cx', (CX + R * Math.cos(ang)).toFixed(1));
     $('load-dot').setAttribute('cy', (CY + R * Math.sin(ang)).toFixed(1));
-    $('load-dot').setAttribute('opacity', (0.6 + 0.4 * (0.5 + 0.5 * Math.sin(t * 1.6))).toFixed(2));
-
-    // slow rotating sheen
-    $('sheen').setAttribute('transform', `rotate(${((t * 14) % 360).toFixed(2)} ${CX} ${CY})`);
-
-    requestAnimationFrame(animate);
   }
 
-  /* ---------- value updates ---------- */
-
   function update(v) {
-    setTarget('cpu-value', v.cpuTempF);
-    setTarget('liquid-value', v.liquidF);
-    setTarget('gpu-value', v.gpuTempF);
-    setTarget('ram-value', v.ramPct);
-    setTarget('power-value', v.power);
-    if (typeof v.cpuTempC === 'number' && isFinite(v.cpuTempC)) {
-      loadTgt = clamp(v.cpuTempC / 100, 0, 1);
-    }
+    setValue('cpu-value', v.cpuTempF);
+    setValue('liquid-value', v.liquidF);
+    setValue('gpu-value', v.gpuTempF);
+    setValue('ram-value', v.ramPct);
+    setValue('power-value', v.power);
+    setRing(v.cpuTempC);
   }
 
   /* ---------- monitoring data mapping ---------- */
@@ -164,18 +124,6 @@
     const gpu = pickGpu(data.gpus);
     const kraken = data.kraken || {};
     const ram = data.ram || {};
-    window.__nzxtLumenGpuSelection = {
-      selected: gpuName(gpu),
-      candidates: Array.isArray(data.gpus)
-        ? data.gpus.map((candidate) => ({
-            name: gpuName(candidate),
-            score: gpuScore(candidate),
-            temperature: num(candidate.temperature, candidate.temp, 0) || 0,
-            power: num(candidate.power, candidate.powerDraw, candidate.watts, 0) || 0,
-            load: normLoad(num(candidate.load, candidate.usage, candidate.utilization, candidate.loadPercent, 0)) * 100,
-          }))
-        : [],
-    };
 
     const cpuTempC = num(cpu.temperature);
     const gpuTempC = num(gpu.temperature);
@@ -199,8 +147,6 @@
 
   /* ---------- bootstrap ---------- */
 
-  requestAnimationFrame(animate);
-
   const params = new URLSearchParams(window.location.search);
   const isKraken = params.get('kraken') === '1';
   let gotRealData = false;
@@ -208,7 +154,13 @@
   window.nzxt = {
     v1: {
       ...(window.nzxt && window.nzxt.v1),
-      onMonitoringDataUpdate: (data) => { gotRealData = true; update(mapMonitoring(data)); },
+      onMonitoringDataUpdate: (data) => {
+        gotRealData = true;
+        const now = Date.now();
+        if (lastUpdateMs !== 0 && now - lastUpdateMs < MIN_UPDATE_MS) return;
+        lastUpdateMs = now;
+        update(mapMonitoring(data));
+      },
     },
   };
 
